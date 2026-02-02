@@ -60,7 +60,7 @@ def main(data_dir: str, *, push_to_hub: bool = False):
             },
             "state": {
                 "dtype": "float32",
-                "shape": (8,),
+                "shape": (,),
                 "names": ["state"],
             },
             "actions": {

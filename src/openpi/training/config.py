@@ -20,6 +20,7 @@ import openpi.models.tokenizer as _tokenizer
 import openpi.policies.aloha_policy as aloha_policy
 import openpi.policies.droid_policy as droid_policy
 import openpi.policies.libero_policy as libero_policy
+import openpi.policies.ur5e_policy as ur5e_policy
 import openpi.shared.download as _download
 import openpi.shared.normalize as _normalize
 import openpi.training.droid_rlds_dataset as droid_rlds_dataset
@@ -28,7 +29,7 @@ import openpi.training.misc.roboarena_config as roboarena_config
 import openpi.training.optimizer as _optimizer
 import openpi.training.weight_loaders as weight_loaders
 import openpi.transforms as _transforms
-
+# import openpi.training.lora as _lora
 ModelType: TypeAlias = _model.ModelType
 # Work around a tyro issue with using nnx.filterlib.Filter directly.
 Filter: TypeAlias = nnx.filterlib.Filter
@@ -161,7 +162,73 @@ class ModelTransformFactory(GroupFactory):
                         )
                     ],
                 )
+# config.py 맨 위에 추가
 
+class UR5eWeightLoader(weight_loaders.CheckpointWeightLoader):
+    def load(self, params_shape):
+        # 1. Base 모델 가중치 로드 (try-except는 부모 클래스 구조에 따라 선택)
+        try:
+            loaded_params = super().load(params_shape)
+        except Exception:
+            # 부모 로더가 모양 체크를 먼저 해서 에러를 뱉는 경우를 대비해 
+            # 내부적으로 raw loading을 하거나, 일단 진행 (OpenPI 구조상 보통 로드 후 체크함)
+            loaded_params = super().load(params_shape)
+        
+        # 2. 모양 비교 및 교체 함수
+        def resize_mismatch(loaded, expected):
+            # 딕셔너리 재귀 탐색
+            if isinstance(loaded, dict):
+                 # loaded에 있는 키가 expected에도 있으면 재귀 호출, 없으면 그대로
+                 return {k: resize_mismatch(v, expected[k]) if k in expected else v for k, v in loaded.items()}
+            
+            # 실제 가중치(배열) 비교
+            if hasattr(loaded, 'shape') and hasattr(expected, 'shape'):
+                if loaded.shape != expected.shape:
+                    print(f"⚠️ [Shape Mismatch] Loaded {loaded.shape} vs Expected {expected.shape}")
+                    print(f"   👉 기존 가중치를 버리고 '새로운 랜덤 가중치'를 사용합니다.")
+                    
+                    # [핵심 수정] 자르는 게 아니라, expected(랜덤 초기값)를 그대로 반환합니다.
+                    return expected 
+                    
+            return loaded
+
+        # 3. 적용
+        return resize_mismatch(loaded_params, params_shape)
+        
+# [config.py 맨 위에 수정할 코드]
+
+# config.py 맨 위에 추가
+
+# class UR5eWeightLoader(weight_loaders.CheckpointWeightLoader):
+#     def load(self, params_shape):
+#         # 1. Base 모델 가중치 로드 (try-except는 부모 클래스 구조에 따라 선택)
+#         try:
+#             loaded_params = super().load(params_shape)
+#         except Exception:
+#             # 부모 로더가 모양 체크를 먼저 해서 에러를 뱉는 경우를 대비해 
+#             # 내부적으로 raw loading을 하거나, 일단 진행 (OpenPI 구조상 보통 로드 후 체크함)
+#             loaded_params = super().load(params_shape)
+        
+#         # 2. 모양 비교 및 교체 함수
+#         def resize_mismatch(loaded, expected):
+#             # 딕셔너리 재귀 탐색
+#             if isinstance(loaded, dict):
+#                  # loaded에 있는 키가 expected에도 있으면 재귀 호출, 없으면 그대로
+#                  return {k: resize_mismatch(v, expected[k]) if k in expected else v for k, v in loaded.items()}
+            
+#             # 실제 가중치(배열) 비교
+#             if hasattr(loaded, 'shape') and hasattr(expected, 'shape'):
+#                 if loaded.shape != expected.shape:
+#                     print(f"⚠️ [Shape Mismatch] Loaded {loaded.shape} vs Expected {expected.shape}")
+#                     print(f"   👉 기존 가중치를 버리고 '새로운 랜덤 가중치'를 사용합니다.")
+                    
+#                     # [핵심 수정] 자르는 게 아니라, expected(랜덤 초기값)를 그대로 반환합니다.
+#                     return expected 
+                    
+#             return loaded
+
+#         # 3. 적용
+#         return resize_mismatch(loaded_params, params_shape)
 
 @dataclasses.dataclass(frozen=True)
 class DataConfigFactory(abc.ABC):
@@ -199,6 +266,42 @@ class DataConfigFactory(abc.ABC):
             logging.info(f"Norm stats not found in {data_assets_dir}, skipping.")
         return None
 
+@dataclasses.dataclass(frozen=True)
+class LeRobotUR5eDataConfig(DataConfigFactory):
+    """UR5e용 데이터 설정 (LeRobot 포맷)"""
+    
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        # 1. 키 이름 매핑 (데이터셋 -> 모델 내부 이름)
+        repack_transform = _transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "image": "image",
+                        "wrist_image": "wrist_image",
+                        "state": "state",
+                        "actions": "actions",
+                        "task": "prompt",
+                    }
+                )
+            ]
+        )
+
+        # 2. 데이터 변환기 연결
+        data_transforms = _transforms.Group(
+            inputs=[ur5e_policy.UR5eInputs(model_type=model_config.model_type)],
+            outputs=[ur5e_policy.UR5eOutputs()],
+        )
+
+        # 3. 모델 변환기 (토크나이저 등)
+        model_transforms = ModelTransformFactory()(model_config)
+
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+        )
 
 @dataclasses.dataclass(frozen=True)
 class FakeDataConfig(DataConfigFactory):
@@ -965,6 +1068,86 @@ _CONFIGS = [
         exp_name="debug_pi05",
         wandb_enabled=False,
     ),
+    # # ... (기존 설정들) ...
+    
+    # # [추가] 내 UR5e 학습 설정
+    # TrainConfig(
+    #     name="pi0_ur5e",  # 👈 터미널에서 부를 이름
+    #     model=pi0_config.Pi0Config(
+    #         action_dim=7,     # 관절 개수
+    #         action_horizon=10 # 한 번에 예측할 미래 프레임 수
+    #     ),
+    #     data=LeRobotUR5eDataConfig(
+    #         repo_id="gubam/mujoco_UR5e_dataset",  # 👈 내 데이터셋 주소
+    #         base_config=DataConfig(prompt_from_task=True),
+    #     ),
+    #     # Pi0 기본 모델(Base)에서 가중치 불러오기
+    #     weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
+    #     num_train_steps=20_000,
+    #     batch_size=8,
+    # ),
+    TrainConfig(
+        name="pi0_ur5e",  #  터미널에서 부를 이름
+        model=pi0_config.Pi0Config(
+            pi05 = True,
+            action_dim=7,     # 관절 개수
+            action_horizon=10 # 한 번에 예측할 미래 프레임 수
+        ),
+        data=LeRobotUR5eDataConfig(
+             repo_id="gubam/UR5e_dataset",  # 👈 내 데이터셋 주소
+
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        # Pi0 기본 모델(Base)에서 가중치 불러오기
+        weight_loader=UR5eWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
+        num_train_steps=20_000,
+        batch_size=8,
+        save_interval=5000,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+    ),
+    # [맨 위에 import 추가]
+
+# ... (중간 생략) ...
+
+    # TrainConfig(
+    #     name="pi0_ur5e_lora",  # 이름에 lora라고 붙여주면 구분하기 좋겠죠?
+    #     model=pi0_config.Pi0Config(
+    #         action_dim=7,
+    #         action_horizon=10
+    #     ),
+    #     data=LeRobotUR5eDataConfig(
+    #         repo_id="gubam/mujoco_UR5e_dataset",
+    #         base_config=DataConfig(prompt_from_task=True),
+    #     ),
+    #     # 아까 만든 커스텀 로더 (그대로 유지)
+    #     weight_loader=UR5eWeightLoader("gs://openpi-assets/checkpoints/pi0_fast_base/params"),
+        
+    #     # 🔥 [핵심 추가] LoRA 설정
+    #     lora=_lora.LoraConfig(
+    #         rank=32,        # 보조 신경망의 크기 (16, 32, 64 중 선택. 32 추천)
+    #         alpha=32,       # 스케일링 팩터 (보통 rank와 같거나 2배로 설정)
+    #         dropout=0.05,   # 과적합 방지
+    #         # PaliGemma(뇌)의 Attention 부분에만 LoRA를 붙입니다.
+    #         # (이 설정이 없으면 자동으로 적절한 곳을 찾거나 전체에 붙입니다)
+    #     ),
+
+    #     num_train_steps=20_000,
+    #     batch_size=8,
+    #     save_interval=5000,
+
+    #     # 🔥 [핵심 수정] 학습률 스케줄 (LoRA는 과감하게!)
+    #     lr_schedule=_optimizer.CosineDecaySchedule(
+    #         warmup_steps=1_000,
+    #         peak_lr=2e-4,        # 👈 5e-5(Full FT) -> 2e-4(LoRA)로 올림!
+    #         decay_steps=20_000,  # 전체 스텝 수와 맞춤
+    #         decay_lr=1e-5,       # 끝날 때도 너무 작지 않게
+    #     ),
+    # ),
     # RoboArena & PolaRiS configs.
     *roboarena_config.get_roboarena_configs(),
     *polaris_config.get_polaris_configs(),
